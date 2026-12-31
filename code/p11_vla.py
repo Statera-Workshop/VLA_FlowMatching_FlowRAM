@@ -129,7 +129,7 @@ class LM(nn.Module):                            # the first NL Llama layers of t
             if s.lin:                           # positive feature map instead of softmax: normalised kernel phi(q) phi(k)^T (associative, so linear cost is possible)
                 z = s.phi[n].exp(); A = F.softplus(q * z) @ F.softplus(k * z).transpose(-1, -2); A = A.masked_fill(~m, 0.); A = A / A.sum(-1, keepdim=True).clamp(min=1e-6); o = A.to(v.dtype) @ v
             elif want or prune is not None:
-                A = (q @ k.transpose(-1, -2) / s.hd ** .5).masked_fill(~m, -1e9).softmax(-1); o = A.to(v.dtype) @ v; w = (ok & ~vis).float(); sc = (A.mean(1) * w[..., None]).sum(1) / w.sum(1, keepdim=True); att = att + sc
+                A = (q @ k.transpose(-1, -2) / s.hd ** .5).masked_fill(~m, -1e9).softmax(-1); o = A.to(v.dtype) @ v; w = (ok & ~vis).float(); R = (q @ k.transpose(-1, -2) / s.hd ** .5).float().masked_fill(~vis[:, None, None], -1e9).softmax(-1); sc = (R.mean(1) * w[..., None]).sum(1) / w.sum(1, keepdim=True); att = att + sc      # relevance of the image tokens for the instruction; the instruction stands BEFORE the image, so the causal weights A would all be 0
             else:
                 o = F.scaled_dot_product_attention(q.to(v.dtype), k.to(v.dtype), v, attn_mask=m)
             x = x + l["o"](o.transpose(1, 2).reshape(B, T, -1)); y = s.nrm(x, l["n2"]); x = x + l["d"](F.silu(l["g"](y)) * l["u"](y))
@@ -158,7 +158,7 @@ class Expert(nn.Module):
         super().__init__(); s.m = nn.Sequential(nn.LayerNorm(D), nn.Linear(D, d)); s.vp = nn.Parameter(torch.randn(NV, d) * .02); s.i, s.st = nn.Linear(out, d), nn.Linear(4, d); s.t = nn.Sequential(nn.Linear(64, d), nn.SiLU(), nn.Linear(d, d)); s.p = nn.Parameter(torch.randn(HZ + 1, d) * .02); s.b = nn.ModuleList(Blk(d) for _ in range(L)); s.n, s.o = nn.LayerNorm(d), nn.Linear(d, out); s.nt = nt; s.tx = nn.Sequential(nn.Linear(nt * d, d), nn.SiLU(), nn.Linear(d, d)); s.pq, s.pk, s.pv, s.po = nn.Sequential(nn.Linear(nt * d, d), nn.SiLU(), nn.Linear(d, 2 * d)), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d)), nn.Linear(2 * d, d), nn.Linear(d, 2); s.aux = None
 
     def ins(s, m, ok=None):                     # the instruction states (fixed template, always the first nt memory tokens) condition every action token; two pointer queries
-        t = m[:, :s.nt].flatten(1); v = m[:, s.nt:]; l = s.pq(t).view(len(m), 2, -1) @ s.pk(v).transpose(1, 2) / m.shape[-1] ** .5; f = l.float().softmax(-1).to(v.dtype) @ v; s.aux = s.po(f).float(); return (s.tx(t) + s.pv(f.flatten(1)))[:, None]     # (block, plate) attend to the image tokens
+        t = m[:, :s.nt].flatten(1); v = m[:, s.nt:]; l = s.pq(t).view(len(m), 2, -1) @ s.pk(v).transpose(1, 2) / m.shape[-1] ** .5; s.pa = l.detach().float().softmax(-1); f = l.float().softmax(-1).to(v.dtype) @ v; s.aux = s.po(f).float(); return (s.tx(t) + s.pv(f.flatten(1)))[:, None]     # (block, plate) attend to the image tokens
 
     def memory(s, h, vis, idx, n0):             # n0 = index of the first image token
         k = (idx - n0).clamp(0, NV - 1); return s.m(h) + s.vp[k] * vis[..., None]
@@ -359,7 +359,7 @@ class FlashVLA(VLA):                            # training-free: image tokens ke
     comp = True
 
     def reset(s):
-        super().reset(); s.on = getattr(s, "on", False); s.last, s.lk, s.reuse, s.tot = None, None, 0, 0
+        super().reset(); s.on = getattr(s, "on", False); s.nk = getattr(s, "nk", NV // 2); s.last, s.lk, s.reuse, s.tot = None, None, 0, 0
 
     def act(s, b):
         if not s.on:
@@ -368,10 +368,10 @@ class FlashVLA(VLA):                            # training-free: image tokens ke
         def pr(n, x, sc, vis):
             if n != 2:
                 return None
-            v = x[:, -NV:].float(); U, S, _ = torch.linalg.svd(v - v.mean(1, keepdim=True), full_matrices=False); c = torch.zeros_like(sc); c[:, -NV:] = (U[..., :8].abs() * S[:, None, :8]).sum(-1) / S[:, None, :8].sum(-1); a = sc.clone(); a = a / a[:, -NV:].amax(1, keepdim=True); return keep(vis, c / c.amax(1, keepdim=True) + a, NV // 2)
+            v = x[:, -NV:].float(); U, S, _ = torch.linalg.svd(v - v.mean(1, keepdim=True), full_matrices=False); c = torch.zeros_like(sc); c[:, -NV:] = (U[..., :8].abs() * S[:, None, :8]).sum(-1) / S[:, None, :8].sum(-1); a = sc.clone(); a = a / a[:, -NV:].amax(1, keepdim=True); return keep(vis, c / c.amax(1, keepdim=True) + a, s.nk)
         h, ok, vis, idx, _ = s.lm(*s.seq(b["v"], b["pr"]), prune=pr); s.kept.append(vis.float().sum(1).mean().item()); a = s.sample(b, (s.x.memory(h, vis, idx, s.n0), ok)); k = torch.zeros(len(a), s.n0 + NV, device=dev).scatter_(1, idx, 1.)[:, -NV:]
         if s.last is not None:                  # reuse: same direction, same gripper command, almost the same tokens -> second half of the old chunk (no expert call needed on a robot)
-            o = s.last[:, 4:]; c = F.cosine_similarity(o[..., :2].sum(1), s.last[:, :4, :2].sum(1), dim=-1) > .98; q = ((o[..., 2] > 0) == (s.last[:, :4, 2] > 0)).all(1) & (((k * s.lk).sum(1) / (NV // 2)) > .8) & (o[..., :2].norm(dim=-1).amin(1) > .5) & ~s.was; s.reuse += q.sum().item(); s.tot += len(q); a = torch.where(q[:, None, None], torch.cat([o, a[:, 4:]], 1), a); s.was = q
+            o = s.last[:, 4:]; c = F.cosine_similarity(o[..., :2].sum(1), s.last[:, :4, :2].sum(1), dim=-1) > .98; q = ((o[..., 2] > 0) == (s.last[:, :4, 2] > 0)).all(1) & (((k * s.lk).sum(1) / s.nk) > .8) & (o[..., :2].norm(dim=-1).amin(1) > .5) & ~s.was; s.reuse += q.sum().item(); s.tot += len(q); a = torch.where(q[:, None, None], torch.cat([o, a[:, 4:]], 1), a); s.was = q
         else:
             s.was = torch.zeros(len(a), dtype=torch.bool, device=dev)
         s.last, s.lk = a, k; return a
@@ -384,7 +384,7 @@ class SpecPrune(VLA):                           # static pruning before the firs
     comp = True
 
     def reset(s):
-        super().reset(); s.on = getattr(s, "on", False); s.g, s.pv = None, None
+        super().reset(); s.on = getattr(s, "on", False); s.all = getattr(s, "all", False); s.g, s.pv = None, None
 
     def act(s, b):
         if not s.on:
@@ -393,17 +393,22 @@ class SpecPrune(VLA):                           # static pruning before the firs
 
         def pr(n, y, sc, vi):                   # action-aware controller: keep more tokens during slow, fine motion
             if n == 1 and not full:
-                d = (b["v"] - s.pv).norm(dim=-1); z = torch.zeros(len(y), T, device=dev); z[:, -NV:] = s.g / s.g.amax(1, keepdim=True) + (d / d.amax(1, keepdim=True).clamp(min=1e-6)); return keep(vi, z, 40 if fine else 28)
-            if n == 6:
-                return keep(vi, sc, 28 if fine else 18)
-        h, ok, vis, idx, at = s.lm(x, ok, vis, prune=pr); s.kept.append(vis.float().sum(1).mean().item()); G = torch.zeros(len(x), T, device=dev).scatter_(1, idx, at.float())[:, -NV:]; s.g = G if full else torch.where(G > 0, G, s.g * .9); s.pv = b["v"]; a = s.sample(b, (s.x.memory(h, vis, idx, s.n0), ok)); s.sp = a[:, :4, :2].norm(dim=-1).mean(1); return a
+                d = (b["v"] - s.pv).norm(dim=-1); z = torch.zeros(len(y), T, device=dev); z[:, -NV:] = s.g / s.g.amax(1, keepdim=True) + (d / d.amax(1, keepdim=True).clamp(min=1e-6)); s.ix = keep(vi, z, NV if s.all else 40 if fine else 28); return s.ix
+            if n == 6 and not full:             # the first inference of an episode is complete: it provides the global information
+                return keep(vi, sc / sc.amax(1, keepdim=True) + z0(vi), int(vi[0].sum()) if s.all else 28 if fine else 18)
+
+        def z0(vi):                             # the same global information for the tokens that are left
+            z = torch.zeros(len(x), T, device=dev); z[:, -NV:] = s.g / s.g.amax(1, keepdim=True); return z.gather(1, s.ix)
+        h, ok, vis, idx, at = s.lm(x, ok, vis, prune=pr); s.kept.append(vis.float().sum(1).mean().item()); a = s.sample(b, (s.x.memory(h, vis, idx, s.n0), ok)); G = torch.zeros(len(x), T, device=dev).scatter_(1, idx[:, s.n0:], s.x.pa.amax(1))[:, -NV:]; s.g = G if full else torch.where(G > 0, G, s.g * .9); s.pv = b["v"]; s.sp = a[:, :4, :2].norm(dim=-1).mean(1); return a
 
 
 class LightVLA(VLA):                            # learned queries pick image tokens with a hard Gumbel-softmax, trained with the action loss only; no fixed pruning ratio
-    comp, phases, M = True, (.5, .5), 40
+    comp, phases, M = True, (.5, .5), NV
 
     def build(s):
-        d = s.lm.D; s.q = nn.Parameter(torch.randn(s.M, 128) * .5); s.tx, s.k = nn.Linear(d, 128), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)); s.kp = nn.Parameter(torch.randn(NV, 128) * .5); s.on = False
+        d = s.lm.D; o = nn.init.orthogonal_(torch.empty(NV, 128)) * (6 * 128 ** .5) ** .5; s.q, s.kp = nn.Parameter(o.clone()), nn.Parameter(o.clone()); s.tx, s.qv, s.k = nn.Linear(d, 128), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)); s.on = False    # one query per image token, made from the token and the instruction; at the start every query prefers its own token
+        for l in (s.tx, s.qv[1], s.k[1]):
+            l.weight.data *= .1
 
     def phase(s, ph):
         s.on = ph == 1
@@ -411,7 +416,7 @@ class LightVLA(VLA):                            # learned queries pick image tok
     def mem(s, b):
         if not s.on:
             return super().mem(b)
-        e = s.lm.emb(s.ids[b["pr"]]); w = s.iok[b["pr"]][..., None]; l = (s.q + s.tx(F.layer_norm((e * w).sum(1) / w.sum(1), e.shape[-1:]))[:, None]) @ (s.k(b["v"]) + s.kp).transpose(1, 2) / 128 ** .5; o = F.gumbel_softmax(l, 1., hard=True) if s.training else F.one_hot(l.argmax(-1), NV).float(); v = o.to(b["v"].dtype) @ b["v"]; h, ok, vis, idx, _ = s.lm(*s.seq(v, b["pr"])); m = s.x.m(h); m = torch.cat([m[:, :s.n0], m[:, s.n0:] + o.to(m.dtype) @ s.x.vp], 1)
+        e = s.lm.emb(s.ids[b["pr"]]); w = s.iok[b["pr"]][..., None]; l = (s.q + s.qv(b["v"]) + s.tx(F.layer_norm((e * w).sum(1) / w.sum(1), e.shape[-1:]))[:, None]) @ (s.k(b["v"]) + s.kp).transpose(1, 2) / 128 ** .5; o = F.gumbel_softmax(l, 1., hard=True) if s.training else F.one_hot(l.argmax(-1), NV).float(); v = o.to(b["v"].dtype) @ b["v"]; h, ok, vis, idx, _ = s.lm(*s.seq(v, b["pr"])); m = s.x.m(h); m = torch.cat([m[:, :s.n0], m[:, s.n0:] + o.to(m.dtype) @ s.x.vp], 1)
         if not s.training:
             s.kept.append((o.amax(1) > 0).float().sum(1).mean().item())
         return m, ok
@@ -446,22 +451,22 @@ class ReSET(VLA):                               # score network + reduction poli
     phases = (1.,)
 
     def build(s):
-        s.x2 = Expert(s.lm.D, nt=s.n0); s.sc = nn.Sequential(nn.LayerNorm(384), nn.Linear(384, 1)); s.sq = nn.Parameter(torch.randn(1, 384) * .02); s.sb = nn.ModuleList(Blk(384) for _ in range(2)); s.on = True
+        s.x2 = Expert(s.lm.D, nt=s.n0); s.sc = nn.Sequential(nn.LayerNorm(384), nn.Linear(384, 1)); s.sq = nn.Parameter(torch.randn(1, 384) * .02); s.sb = nn.ModuleList(Blk(384) for _ in range(2)); s.ss = nn.Linear(4, 384); s.on = True
 
-    def score(s, m, ok):
-        q = s.sq.expand(len(m), -1, -1)
+    def score(s, m, ok, st):                    # 1 = the reduction policy is responsible: the plate is occupied or the other block is still in the gripper
+        q = s.sq.expand(len(m), -1, -1) + s.ss(st)[:, None]
         for l in s.sb:
             q = l(q, m, ok)
         return s.sc(q)[:, 0, 0]
 
     def loss(s, b, ph):
         c = b["o"]; k = s.lm(*s.seq(b["v"], b["pr"])); h = s.lm(*s.seq(c["v"], c["pr"])); m1 = s.x.memory(k[0], k[2], k[3], s.n0), k[1]; v, y, _, _ = s.flow(b, b["a"], m1); l = F.mse_loss(v, y); x = s.x; s.x = s.x2; m2 = s.x.memory(h[0], h[2], h[3], s.n0), h[1]; v, y, _, _ = s.flow(c, c["a"], m2); s.x = x
-        return l + F.mse_loss(v, y) + .5 * F.binary_cross_entropy_with_logits(torch.cat([s.score(s.x2.memory(k[0], k[2], k[3], s.n0), k[1]), s.score(*m2)]).float(), torch.cat([torch.zeros(len(m1[0]), device=dev), c["bl"]]))
+        return l + F.mse_loss(v, y) + .5 * F.binary_cross_entropy_with_logits(torch.cat([s.score(s.x2.memory(k[0], k[2], k[3], s.n0), k[1], b["st"]), s.score(*m2, c["st"])]).float(), torch.cat([torch.zeros(len(m1[0]), device=dev), c["bl"]]))
 
     def act(s, b):
         h, ok, vis, idx, _ = s.lm(*s.seq(b["v"], b["pr"])); a = s.sample(b, (s.x.memory(h, vis, idx, s.n0), ok))
         if s.on:
-            m = s.x2.memory(h, vis, idx, s.n0); x = s.x; s.x = s.x2; c = s.sample(b, (m, ok)); s.x = x; q = s.score(m, ok) > 0; s.kept.append(q.float().mean().item()); a = torch.where(q[:, None, None], c, a)
+            m = s.x2.memory(h, vis, idx, s.n0); x = s.x; s.x = s.x2; c = s.sample(b, (m, ok)); s.x = x; q = s.score(m, ok, b["st"]) > 0; s.kept.append(q.float().mean().item()); a = torch.where(q[:, None, None], c, a)
         return a
 
 
@@ -486,13 +491,13 @@ def collect(n, g, eye, occ=False):              # noisy expert states: previous 
             c = copy.copy(w); im = c.to_(dev).render().cpu()
             for k, d in enumerate((-4, 0, HZ)):
                 m = t == (T + d).clamp(min=0); S[k][m] = im[m]
-            m = t == T; w.b0 = torch.where(m[:, None, None], w.b, getattr(w, 'b0', w.b)); st[m] = w.state()[m]; bl[m] = w.blocked().float()[m]; a = act(); q = (t >= T) & (t < T + HZ); ch[w.ix[q], (t - T)[q]] = a[q]; no = torch.randn(200, 2, generator=g) * .5 * (t < T).float()[:, None]; fl = (torch.rand(200, 1, generator=g) < .06) & (t < T)[:, None]; w.step(torch.cat([a[:, :2] + no, torch.where(fl, -a[:, 2:], a[:, 2:])], 1))
+            m = t == T; w.b0 = torch.where(m[:, None, None], w.b, getattr(w, 'b0', w.b)); st[m] = w.state()[m]; bl[m] = (w.blocked() | (w.h == w.ob)).float()[m]; a = act(); q = (t >= T) & (t < T + HZ); ch[w.ix[q], (t - T)[q]] = a[q]; no = torch.randn(200, 2, generator=g) * .5 * (t < T).float()[:, None]; fl = (torch.rand(200, 1, generator=g) < .06) & (t < T)[:, None]; w.step(torch.cat([a[:, :2] + no, torch.where(fl, -a[:, 2:], a[:, 2:])], 1))
         v = [eye(S[k]).half().cpu() for k in ((0, 1, 2) if not occ else (1,))]; out.append(dict(v=v[1] if not occ else v[0], pr=w.pair(), st=st, a=ch, im=(F.interpolate(S[1], size=(64 * 2, 64 * 2)) * 255).byte(), bl=bl, tg=torch.cat([w.b0[w.ix, w.ob if occ else w.ti], w.anchor if occ else w.p[w.ix, w.tp]], 1), **({} if occ else dict(vp=v[0], vn=v[2]))))
     return {k: torch.cat([o[k] for o in out])[:n] for k in out[0]}
 
 
 def path(n):
-    return P.DATA / f"p11_vla_{n}.pt"
+    return P.DATA / f"p11_vla2_{n}.pt"
 
 
 def prep(n, eye):
@@ -595,6 +600,8 @@ if __name__ == "__main__":
             net.on = False; ex["success_uncompressed"] = roll(net, eye, a.neval); net.on = True
         if th:
             net.on = False; ref = roll(net, eye, a.neval, **kw); net.on = True; mn = ref + .2
+        if a.model in ("flashvla", "specprune"):  # check of the pruning path itself: nothing is removed, so the success must stay about the same
+            net.nk, net.all = NV, True; ex["success_pruning_path_keeping_all"] = roll(net, eye, a.neval); net.nk, net.all, net.kept = NV // 2, False, []
         v = roll(net, eye, a.neval, **kw)
         if M.comp:
             mn = max(mn, .9 * ex["success_uncompressed"])
