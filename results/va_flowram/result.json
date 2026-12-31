@@ -1,0 +1,32 @@
+{
+  "model": "va_flowram",
+  "group": "VLA",
+  "stage": "S-train",
+  "metric": "success_rate",
+  "value": 0.9950000047683716,
+  "baseline": 0.16500000655651093,
+  "criteria": {
+    "loss_drop": 0.8,
+    "metric_min": 0.365
+  },
+  "status": "ok",
+  "reason": "",
+  "start": "2026-12-31 08:01:59",
+  "extra": {
+    "trained_params": 11516549,
+    "base": "SmolVLM-256M-Instruct (first 12 language layers, frozen) + flow-matching expert",
+    "light_reimplementation": true,
+    "seed": 777,
+    "bs": 32,
+    "demos": 6000,
+    "simple_reference": 0.16500000655651093,
+    "train_min": 15.0,
+    "peak_vram_gb": 2.13,
+    "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU"
+  },
+  "first10_loss": 0.5370777224584877,
+  "last10_loss": 0.02411823423221699,
+  "steps": 17763,
+  "gpu_h": 0.261,
+  "end": "2026-12-31 08:17:37"
+}

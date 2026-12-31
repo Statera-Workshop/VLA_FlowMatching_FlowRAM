@@ -1,0 +1,10 @@
+{
+  "assets": [
+    {
+      "file": "va_flowram_model.pth",
+      "run": "va_flowram",
+      "sha256": "eaf4b3e25b8910e911145f5078faab6dec1f02031d542a477b50a2ed40d32614",
+      "mb": 46.1
+    }
+  ]
+}
