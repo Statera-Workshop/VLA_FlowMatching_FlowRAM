@@ -406,17 +406,21 @@ class LightVLA(VLA):                            # learned queries pick image tok
     comp, phases, M = True, (.5, .5), NV
 
     def build(s):
-        d = s.lm.D; o = nn.init.orthogonal_(torch.empty(NV, 128)) * (6 * 128 ** .5) ** .5; s.q, s.kp = nn.Parameter(o.clone()), nn.Parameter(o.clone()); s.tx, s.qv, s.k = nn.Linear(d, 128), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)); s.on = False    # one query per image token, made from the token and the instruction; at the start every query prefers its own token
+        d = s.lm.D; o = nn.init.orthogonal_(torch.empty(NV, 128)); s.q, s.kp = nn.Parameter(o.clone()), nn.Parameter(o.clone()); s.tx, s.qv, s.k = nn.Linear(d, 128), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)), nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128)); s.on = False    # one query per image token, made from the token and the instruction; at the start every query prefers its own token
         for l in (s.tx, s.qv[1], s.k[1]):
-            l.weight.data *= .1
+            l.weight.data *= .012; l.bias.data.zero_()
 
     def phase(s, ph):
         s.on = ph == 1
 
+    def params(s, ph):                          # the token selector has its own, slower group; its gradients are clipped apart from those of the policy
+        sel = {id(p) for m in (s.tx, s.qv, s.k) for p in m.parameters()} | {id(s.q), id(s.kp)}; g = super().params(ph)[0]["params"]; s.split = True
+        return [{"params": [p for p in g if id(p) not in sel], "lr": 3e-4}, {"params": [p for p in g if id(p) in sel], "lr": 1e-4}]
+
     def mem(s, b):
         if not s.on:
             return super().mem(b)
-        e = s.lm.emb(s.ids[b["pr"]]); w = s.iok[b["pr"]][..., None]; l = (s.q + s.qv(b["v"]) + s.tx(F.layer_norm((e * w).sum(1) / w.sum(1), e.shape[-1:]))[:, None]) @ (s.k(b["v"]) + s.kp).transpose(1, 2) / 128 ** .5; o = F.gumbel_softmax(l, 1., hard=True) if s.training else F.one_hot(l.argmax(-1), NV).float(); v = o.to(b["v"].dtype) @ b["v"]; h, ok, vis, idx, _ = s.lm(*s.seq(v, b["pr"])); m = s.x.m(h); m = torch.cat([m[:, :s.n0], m[:, s.n0:] + o.to(m.dtype) @ s.x.vp], 1)
+        e = s.lm.emb(s.ids[b["pr"]]); w = s.iok[b["pr"]][..., None]; q = F.normalize((s.q + s.qv(b["v"]) + s.tx(F.layer_norm((e * w).sum(1) / w.sum(1), e.shape[-1:]))[:, None]).float(), dim=-1); k = F.normalize((s.k(b["v"]) + s.kp).float(), dim=-1); l = (q @ k.transpose(1, 2)).float() * 6; o = F.gumbel_softmax(l, 1., hard=True) if s.training else F.one_hot(l.argmax(-1), NV).float(); v = o.to(b["v"].dtype) @ b["v"]; h, ok, vis, idx, _ = s.lm(*s.seq(v, b["pr"])); m = s.x.m(h); m = torch.cat([m[:, :s.n0], m[:, s.n0:] + o.to(m.dtype) @ s.x.vp], 1)
         if not s.training:
             s.kept.append((o.amax(1) > 0).float().sum(1).mean().item())
         return m, ok
@@ -587,7 +591,7 @@ if __name__ == "__main__":
                     b["o"] = pick(D["o"], a.bs)
                 with torch.autocast(dev.type, dtype=torch.bfloat16):
                     l = net.loss(b, ph); l = l + pointer(net, b, l)
-                opt.zero_grad(set_to_none=True); l.backward(); q = nn.utils.clip_grad_norm_([p for u in pg for p in u["params"]], 1.)
+                opt.zero_grad(set_to_none=True); l.backward(); q = sum(nn.utils.clip_grad_norm_(u["params"], 1.) for u in pg) if getattr(net, "split", False) else nn.utils.clip_grad_norm_([p for u in pg for p in u["params"]], 1.)
                 if not torch.isfinite(q):
                     job.finish(None, "fail", "non_finite_gradient"); return
                 opt.step(); n += 1; st += 1
